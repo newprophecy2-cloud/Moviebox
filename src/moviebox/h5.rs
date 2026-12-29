@@ -689,4 +689,44 @@ impl H5Client {
         }
         None
     }
+
+    pub async fn captions_via_h5(&self, subject_id: &str, resource_id: &str) -> Result<String, String> {
+        let tok = self.ensure_token(false).await?;
+        let dp = self.get_detail_path(subject_id).await;
+        for origin in H5_SEARCH_ORIGINS {
+            let mut url = format!(
+                "{origin}/wefeed-h5api-bff/subject/caption?format=MP4&id={resource_id}&subjectId={subject_id}"
+            );
+            if !dp.is_empty() {
+                url.push_str(&format!("&detailPath={dp}"));
+            }
+            if let Ok(resp) = self
+                .http
+                .get(&url)
+                .timeout(Duration::from_millis(5000))
+                .header("Accept", "application/json")
+                .header("Origin", origin)
+                .header("Referer", format!("{origin}/"))
+                .header("Authorization", format!("Bearer {tok}"))
+                .header("User-Agent", MOBILE_UA)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        if v.get("code").and_then(|c| c.as_i64()) == Some(0) {
+                            let caps = v.pointer("/data/captions").cloned().unwrap_or_else(|| json!([]));
+                            return Ok(json!({
+                                "code": 0,
+                                "message": "ok",
+                                "data": { "captions": caps, "extCaptions": caps }
+                            })
+                            .to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(json!({ "code": 0, "message": "ok", "data": { "captions": [], "extCaptions": [] } }).to_string())
+    }
 }

@@ -210,7 +210,9 @@ impl MovieBoxService {
             return Ok((200, raw, false, src));
         }
 
-        // 3. Details / Season-Info / Tab-Operating -> Mobile BFF if configured, else H5 native fallback
+        let is_captions = bff_path.contains("get-ext-captions") || bff_path.ends_with("/subject-api/caption");
+
+        // 3. Details / Season-Info / Tab-Operating / Captions -> Mobile BFF if configured, else H5 native fallback
         let (raw, src) = if self.bff.is_configured() {
             match self
                 .bff
@@ -221,10 +223,10 @@ impl MovieBoxService {
                 Ok((st, b)) if st != 403 && st != 406 && st != 407 && st < 500 => {
                     return Ok((st, b, false, "mobile-bff"))
                 }
-                _ => self.fallback_catalog_via_h5(is_subject_get, is_season_info, is_tab_operating, &query_map).await?,
+                _ => self.fallback_catalog_via_h5(is_subject_get, is_season_info, is_tab_operating, is_captions, &query_map).await?,
             }
         } else {
-            self.fallback_catalog_via_h5(is_subject_get, is_season_info, is_tab_operating, &query_map).await?
+            self.fallback_catalog_via_h5(is_subject_get, is_season_info, is_tab_operating, is_captions, &query_map).await?
         };
 
         let processed = if is_tab_operating {
@@ -246,30 +248,44 @@ impl MovieBoxService {
         is_subject_get: bool,
         is_season_info: bool,
         is_tab_operating: bool,
+        is_captions: bool,
         query_map: &HashMap<String, String>,
     ) -> Result<(String, &'static str), (u16, String)> {
         if is_subject_get {
             let sid = query_map.get("subjectId").map(String::as_str).unwrap_or("").trim();
-            if sid.is_empty() {
-                return Err((400, "Missing subjectId".to_string()));
+            if sid.is_empty() || !sid.chars().all(|c| c.is_ascii_digit()) {
+                return Err((400, "Invalid or missing subjectId".to_string()));
             }
             return self
                 .h5
                 .subject_get_via_h5(sid)
                 .await
                 .map(|b| (b, "h5-detail"))
-                .map_err(|e| (503, e));
+                .map_err(|e| (404, e));
         }
         if is_season_info {
             let sid = query_map.get("subjectId").map(String::as_str).unwrap_or("").trim();
-            if sid.is_empty() {
-                return Err((400, "Missing subjectId".to_string()));
+            if sid.is_empty() || !sid.chars().all(|c| c.is_ascii_digit()) {
+                return Err((400, "Invalid or missing subjectId".to_string()));
             }
             return self
                 .h5
                 .season_info_via_h5(sid)
                 .await
                 .map(|b| (b, "h5-season"))
+                .map_err(|e| (404, e));
+        }
+        if is_captions {
+            let sid = query_map.get("subjectId").map(String::as_str).unwrap_or("").trim();
+            let rid = query_map.get("id").map(String::as_str).unwrap_or("").trim();
+            if sid.is_empty() || !sid.chars().all(|c| c.is_ascii_digit()) {
+                return Err((400, "Invalid or missing subjectId".to_string()));
+            }
+            return self
+                .h5
+                .captions_via_h5(sid, rid)
+                .await
+                .map(|b| (b, "h5-captions"))
                 .map_err(|e| (503, e));
         }
         if is_tab_operating {

@@ -81,17 +81,12 @@ impl MovieBoxService {
         bff_path: &str,
         raw_query: &str,
         body_text: &str,
-    ) -> Result<(u16, String, bool, &'static str), (u16, String)> {
+    ) -> Result<(u16, String, bool, &'static str, usize), (u16, String)> {
         let effective_pq = normalize_upstream_path(bff_path, raw_query);
-        let query_map: HashMap<String, String> = url::form_urlencoded::parse(
-            effective_pq
-                .split('?')
-                .nth(1)
-                .unwrap_or("")
-                .as_bytes(),
-        )
-        .into_owned()
-        .collect();
+        let query_map: HashMap<String, String> =
+            url::form_urlencoded::parse(effective_pq.split('?').nth(1).unwrap_or("").as_bytes())
+                .into_owned()
+                .collect();
 
         let is_search = method == "POST"
             && (bff_path.ends_with("/subject-api/search/v2")
@@ -105,7 +100,8 @@ impl MovieBoxService {
         let is_subject_get = bff_path.ends_with("/subject-api/get");
         let is_season_info = bff_path.contains("/subject-api/season-info");
         let is_tab_operating = bff_path.contains("/tab-operating");
-        let never_cache = bff_path.contains("resource-position") || bff_path.contains("get-ext-captions");
+        let never_cache =
+            bff_path.contains("resource-position") || bff_path.contains("get-ext-captions");
 
         let cache_key = if is_search {
             format!("POST:{bff_path}:{body_text}")
@@ -115,7 +111,7 @@ impl MovieBoxService {
 
         if !never_cache && (method == "GET" || is_search) {
             if let Some(hit) = self.cache_get(&cache_key).await {
-                return Ok((200, hit, true, "node-cache"));
+                return Ok((200, hit, true, "node-cache", 0));
             }
         }
 
@@ -123,19 +119,27 @@ impl MovieBoxService {
         if is_search {
             let (raw, src) = match self.h5.search(bff_path, body_text).await {
                 Ok(b) => (b, "h5-search"),
-                Err(h5_err) => match self.bff.request_mobile_bff("POST", &effective_pq, Some(body_text)).await {
+                Err(h5_err) => match self
+                    .bff
+                    .request_mobile_bff("POST", &effective_pq, Some(body_text))
+                    .await
+                {
                     Ok((200, b)) => (b, "mobile-bff"),
-                    Ok((st, b)) => return Ok((st, b, false, "mobile-bff")),
+                    Ok((st, b)) => return Ok((st, b, false, "mobile-bff", 0)),
                     Err(_) => return Err((503, format!("Search unavailable: {h5_err}"))),
                 },
             };
             self.cache_put(cache_key, raw.clone(), 180).await;
-            return Ok((200, raw, false, src));
+            return Ok((200, raw, false, src, 0));
         }
 
         // 2. Play / Resource -> Parallel TV BFF + H5 Encrypted Play -> Mobile BFF fallback
         if is_play || is_resource {
-            let subject_id = query_map.get("subjectId").map(String::as_str).unwrap_or("").trim();
+            let subject_id = query_map
+                .get("subjectId")
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim();
             let se = query_map.get("se").map(String::as_str).unwrap_or("0");
             let ep = query_map.get("ep").map(String::as_str).unwrap_or("0");
             if subject_id.is_empty() {
@@ -157,6 +161,7 @@ impl MovieBoxService {
                 }
             }
             let has_tv = !merged_streams.is_empty();
+            let tv_count = merged_streams.len();
             let mut captions = json!([]);
             if let Some(h5_data) = h5_opt {
                 if let Some(c) = h5_data.get("captions") {
@@ -195,11 +200,15 @@ impl MovieBoxService {
                 } else {
                     json!({ "code": 0, "message": "ok", "data": { "streams": merged_streams, "captions": captions } }).to_string()
                 };
-                (body, if has_tv { "h5-tv-merged" } else { "h5-play" })
+                (body, if has_tv { "tv-bff" } else { "h5-play" })
             } else {
-                match self.bff.request_mobile_bff("GET", &effective_pq, None).await {
+                match self
+                    .bff
+                    .request_mobile_bff("GET", &effective_pq, None)
+                    .await
+                {
                     Ok((200, b)) => (b, "mobile-bff"),
-                    Ok((st, b)) => return Ok((st, b, false, "mobile-bff")),
+                    Ok((st, b)) => return Ok((st, b, false, "mobile-bff", 0)),
                     Err(_) => return Err((503, "No playable streams available".to_string())),
                 }
             };
@@ -207,26 +216,51 @@ impl MovieBoxService {
             if !is_placeholder_payload(&raw) && !has_expiring_signed_url(&raw, now_sec()) {
                 self.cache_put(cache_key, raw.clone(), 120).await;
             }
-            return Ok((200, raw, false, src));
+            return Ok((200, raw, false, src, tv_count));
         }
 
-        let is_captions = bff_path.contains("get-ext-captions") || bff_path.ends_with("/subject-api/caption");
+        let is_captions =
+            bff_path.contains("get-ext-captions") || bff_path.ends_with("/subject-api/caption");
 
         // 3. Details / Season-Info / Tab-Operating / Captions -> Mobile BFF if configured, else H5 native fallback
         let (raw, src) = if self.bff.is_configured() {
             match self
                 .bff
-                .request_mobile_bff(method, &effective_pq, if method == "POST" { Some(body_text) } else { None })
+                .request_mobile_bff(
+                    method,
+                    &effective_pq,
+                    if method == "POST" {
+                        Some(body_text)
+                    } else {
+                        None
+                    },
+                )
                 .await
             {
                 Ok((200, b)) => (b, "mobile-bff"),
                 Ok((st, b)) if st != 403 && st != 406 && st != 407 && st < 500 => {
-                    return Ok((st, b, false, "mobile-bff"))
+                    return Ok((st, b, false, "mobile-bff", 0))
                 }
-                _ => self.fallback_catalog_via_h5(is_subject_get, is_season_info, is_tab_operating, is_captions, &query_map).await?,
+                _ => {
+                    self.fallback_catalog_via_h5(
+                        is_subject_get,
+                        is_season_info,
+                        is_tab_operating,
+                        is_captions,
+                        &query_map,
+                    )
+                    .await?
+                }
             }
         } else {
-            self.fallback_catalog_via_h5(is_subject_get, is_season_info, is_tab_operating, is_captions, &query_map).await?
+            self.fallback_catalog_via_h5(
+                is_subject_get,
+                is_season_info,
+                is_tab_operating,
+                is_captions,
+                &query_map,
+            )
+            .await?
         };
 
         let processed = if is_tab_operating {
@@ -240,7 +274,7 @@ impl MovieBoxService {
         if !never_cache && method == "GET" {
             self.cache_put(cache_key, processed.clone(), 300).await;
         }
-        Ok((200, processed, false, src))
+        Ok((200, processed, false, src, 0))
     }
 
     async fn fallback_catalog_via_h5(
@@ -252,7 +286,11 @@ impl MovieBoxService {
         query_map: &HashMap<String, String>,
     ) -> Result<(String, &'static str), (u16, String)> {
         if is_subject_get {
-            let sid = query_map.get("subjectId").map(String::as_str).unwrap_or("").trim();
+            let sid = query_map
+                .get("subjectId")
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim();
             if sid.is_empty() || !sid.chars().all(|c| c.is_ascii_digit()) {
                 return Err((400, "Invalid or missing subjectId".to_string()));
             }
@@ -264,7 +302,11 @@ impl MovieBoxService {
                 .map_err(|e| (404, e));
         }
         if is_season_info {
-            let sid = query_map.get("subjectId").map(String::as_str).unwrap_or("").trim();
+            let sid = query_map
+                .get("subjectId")
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim();
             if sid.is_empty() || !sid.chars().all(|c| c.is_ascii_digit()) {
                 return Err((400, "Invalid or missing subjectId".to_string()));
             }
@@ -276,7 +318,11 @@ impl MovieBoxService {
                 .map_err(|e| (404, e));
         }
         if is_captions {
-            let sid = query_map.get("subjectId").map(String::as_str).unwrap_or("").trim();
+            let sid = query_map
+                .get("subjectId")
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim();
             let rid = query_map.get("id").map(String::as_str).unwrap_or("").trim();
             if sid.is_empty() || !sid.chars().all(|c| c.is_ascii_digit()) {
                 return Err((400, "Invalid or missing subjectId".to_string()));
@@ -296,6 +342,9 @@ impl MovieBoxService {
                 .map(|b| (b, "h5-trending"))
                 .map_err(|e| (503, e));
         }
-        Err((503, "Upstream Mobile BFF not configured for this endpoint".to_string()))
+        Err((
+            503,
+            "Upstream Mobile BFF not configured for this endpoint".to_string(),
+        ))
     }
 }

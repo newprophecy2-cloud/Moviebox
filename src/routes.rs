@@ -61,8 +61,18 @@ pub async fn internal_metrics_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !verify_relay_auth(&headers, &state.cfg.relay_secret, "GET", "/internal/metrics", "") {
-        return json_err(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Invalid relay signature");
+    if !verify_relay_auth(
+        &headers,
+        &state.cfg.relay_secret,
+        "GET",
+        "/internal/metrics",
+        "",
+    ) {
+        return json_err(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "Invalid relay signature",
+        );
     }
     let snap = state.metrics.snapshot();
     Json(json!({
@@ -80,8 +90,18 @@ pub async fn internal_ping_handler(
     headers: HeaderMap,
 ) -> Response {
     let t0 = Instant::now();
-    if !verify_relay_auth(&headers, &state.cfg.relay_secret, "GET", "/relay/internal/ping", "") {
-        return json_err(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Invalid relay signature");
+    if !verify_relay_auth(
+        &headers,
+        &state.cfg.relay_secret,
+        "GET",
+        "/relay/internal/ping",
+        "",
+    ) {
+        return json_err(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "Invalid relay signature",
+        );
     }
     let snap = state.metrics.snapshot();
     let rust_us = t0.elapsed().as_micros() as u64;
@@ -95,9 +115,11 @@ pub async fn internal_ping_handler(
         "inFlight": snap.in_flight,
     }))
     .into_response();
-    let _ = resp
-        .headers_mut()
-        .insert("x-relay-region", HeaderValue::from_str(&state.cfg.region_tag).unwrap_or_else(|_| HeaderValue::from_static("unknown")));
+    let _ = resp.headers_mut().insert(
+        "x-relay-region",
+        HeaderValue::from_str(&state.cfg.region_tag)
+            .unwrap_or_else(|_| HeaderValue::from_static("unknown")),
+    );
     resp
 }
 
@@ -114,17 +136,29 @@ pub async fn relay_mb_handler(
 
     if method != Method::GET && method != Method::POST {
         state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
-        return json_err(StatusCode::METHOD_NOT_ALLOWED, "METHOD_NOT_ALLOWED", "Only GET and POST allowed");
+        return json_err(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "METHOD_NOT_ALLOWED",
+            "Only GET and POST allowed",
+        );
     }
     if body_bytes.len() > MAX_BODY_BYTES {
         state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
-        return json_err(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", "Request body exceeds 64KB");
+        return json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "PAYLOAD_TOO_LARGE",
+            "Request body exceeds 64KB",
+        );
     }
 
     let bff_path = format!("/{}", tail.trim_start_matches('/'));
     if !is_allowed_path(&bff_path) {
         state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
-        return json_err(StatusCode::FORBIDDEN, "FORBIDDEN_PATH", "Unsupported catalog endpoint");
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN_PATH",
+            "Unsupported catalog endpoint",
+        );
     }
 
     let raw_query = if query_pairs.is_empty() {
@@ -147,8 +181,14 @@ pub async fn relay_mb_handler(
         &body_text,
     ) {
         state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
-        state.metrics.record_request(t0.elapsed().as_millis() as u64, true);
-        return json_err(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Invalid relay signature");
+        state
+            .metrics
+            .record_request(t0.elapsed().as_millis() as u64, true);
+        return json_err(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "Invalid relay signature",
+        );
     }
 
     let eff_body = if method == Method::POST && body_text.trim().is_empty() {
@@ -166,7 +206,7 @@ pub async fn relay_mb_handler(
     state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
 
     match result {
-        Ok((status_u16, resp_body, cache_hit, upstream_src)) => {
+        Ok((status_u16, resp_body, cache_hit, upstream_src, tv_count)) => {
             if cache_hit {
                 state.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -179,8 +219,14 @@ pub async fn relay_mb_handler(
             let mut resp = (status, resp_body).into_response();
             let h = resp.headers_mut();
             h.insert("content-type", HeaderValue::from_static("application/json"));
-            h.insert("x-relay-cache", HeaderValue::from_static(if cache_hit { "HIT" } else { "MISS" }));
+            h.insert(
+                "x-relay-cache",
+                HeaderValue::from_static(if cache_hit { "HIT" } else { "MISS" }),
+            );
             h.insert("x-relay-source", HeaderValue::from_static(upstream_src));
+            if let Ok(v) = HeaderValue::from_str(&tv_count.to_string()) {
+                h.insert("x-relay-tv-count", v);
+            }
             if let Ok(v) = HeaderValue::from_str(&state.cfg.region_tag) {
                 h.insert("x-relay-region", v);
             }
@@ -194,7 +240,8 @@ pub async fn relay_mb_handler(
         }
         Err((status_u16, msg)) => {
             state.metrics.record_request(elapsed_ms, true);
-            let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+            let status =
+                StatusCode::from_u16(status_u16).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
             let mut resp = json_err(status, "UPSTREAM_UNAVAILABLE", &msg);
             if let Ok(v) = HeaderValue::from_str(&state.cfg.node_id) {
                 resp.headers_mut().insert("x-relay-node", v);
@@ -227,7 +274,10 @@ fn is_safe_stream_url(raw: &str) -> Option<reqwest::Url> {
     if host == "localhost" || host.ends_with(".local") || host.ends_with(".internal") {
         return None;
     }
-    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+    if let Ok(ip) = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<IpAddr>()
+    {
         match ip {
             IpAddr::V4(v4) => {
                 if v4.is_loopback()
@@ -259,7 +309,11 @@ pub async fn relay_stream_handler(
 
     if body_bytes.len() > MAX_BODY_BYTES {
         state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
-        return json_err(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", "Request body exceeds 64KB");
+        return json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "PAYLOAD_TOO_LARGE",
+            "Request body exceeds 64KB",
+        );
     }
 
     let body_text = String::from_utf8_lossy(&body_bytes).to_string();
@@ -271,15 +325,25 @@ pub async fn relay_stream_handler(
         &body_text,
     ) {
         state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
-        state.metrics.record_request(t0.elapsed().as_millis() as u64, true);
-        return json_err(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Invalid relay signature");
+        state
+            .metrics
+            .record_request(t0.elapsed().as_millis() as u64, true);
+        return json_err(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "Invalid relay signature",
+        );
     }
 
     let payload: RelayStreamReq = match serde_json::from_str(&body_text) {
         Ok(p) => p,
         Err(_) => {
             state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
-            return json_err(StatusCode::BAD_REQUEST, "INVALID_JSON", "Invalid JSON payload");
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "INVALID_JSON",
+                "Invalid JSON payload",
+            );
         }
     };
 
@@ -287,13 +351,24 @@ pub async fn relay_stream_handler(
         Some(u) => u,
         None => {
             state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
-            return json_err(StatusCode::BAD_REQUEST, "INVALID_STREAM_URL", "Invalid or forbidden stream URL");
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "INVALID_STREAM_URL",
+                "Invalid or forbidden stream URL",
+            );
         }
     };
 
     let is_head = payload.method.eq_ignore_ascii_case("HEAD");
-    let req_method = if is_head { reqwest::Method::HEAD } else { reqwest::Method::GET };
-    let mut up_req = state.http.request(req_method, target_url.clone()).timeout(Duration::from_secs(20));
+    let req_method = if is_head {
+        reqwest::Method::HEAD
+    } else {
+        reqwest::Method::GET
+    };
+    let mut up_req = state
+        .http
+        .request(req_method, target_url.clone())
+        .timeout(Duration::from_secs(20));
 
     if let Some(range) = headers.get("range").and_then(|v| v.to_str().ok()) {
         up_req = up_req.header("Range", range);
@@ -316,18 +391,33 @@ pub async fn relay_stream_handler(
         Ok(r) => r,
         Err(e) => {
             state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
-            state.metrics.record_request(t0.elapsed().as_millis() as u64, true);
-            return json_err(StatusCode::BAD_GATEWAY, "UPSTREAM_UNREACHABLE", &format!("Stream upstream failed: {e}"));
+            state
+                .metrics
+                .record_request(t0.elapsed().as_millis() as u64, true);
+            return json_err(
+                StatusCode::BAD_GATEWAY,
+                "UPSTREAM_UNREACHABLE",
+                &format!("Stream upstream failed: {e}"),
+            );
         }
     };
 
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
-    let up_status = StatusCode::from_u16(up_res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    state.metrics.record_request(elapsed_ms, up_status.is_server_error());
+    let up_status =
+        StatusCode::from_u16(up_res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    state
+        .metrics
+        .record_request(elapsed_ms, up_status.is_server_error());
 
     let mut out_headers = HeaderMap::new();
-    for h_name in ["content-type", "content-length", "content-range", "accept-ranges", "retry-after"] {
+    for h_name in [
+        "content-type",
+        "content-length",
+        "content-range",
+        "accept-ranges",
+        "retry-after",
+    ] {
         if let Some(val) = up_res.headers().get(h_name) {
             if let Ok(hn) = axum::http::header::HeaderName::from_bytes(h_name.as_bytes()) {
                 out_headers.insert(hn, val.clone());

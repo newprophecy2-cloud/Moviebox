@@ -1,14 +1,16 @@
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
+use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{atomic::Ordering, Arc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::auth::verify_relay_auth;
 use crate::config::{AppConfig, MAX_BODY_BYTES};
@@ -20,6 +22,7 @@ pub struct AppState {
     pub cfg: AppConfig,
     pub metrics: NodeMetrics,
     pub mb: MovieBoxService,
+    pub http: reqwest::Client,
 }
 
 fn json_err(status: StatusCode, code: &str, msg: &str) -> Response {
@@ -202,3 +205,147 @@ pub async fn relay_mb_handler(
 }
 
 pub async fn query_map_unused_guard(_m: HashMap<String, String>) {}
+
+#[derive(Deserialize)]
+pub struct RelayStreamReq {
+    pub url: String,
+    #[serde(default)]
+    pub referer: String,
+    #[serde(default)]
+    pub cookie: String,
+    #[serde(default)]
+    pub method: String,
+}
+
+fn is_safe_stream_url(raw: &str) -> Option<reqwest::Url> {
+    let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".local") || host.ends_with(".internal") {
+        return None;
+    }
+    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) => {
+                if v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                {
+                    return None;
+                }
+            }
+            IpAddr::V6(v6) => {
+                if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(parsed)
+}
+
+pub async fn relay_stream_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body_bytes: Bytes,
+) -> Response {
+    let t0 = Instant::now();
+    state.metrics.in_flight.fetch_add(1, Ordering::Relaxed);
+
+    if body_bytes.len() > MAX_BODY_BYTES {
+        state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
+        return json_err(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", "Request body exceeds 64KB");
+    }
+
+    let body_text = String::from_utf8_lossy(&body_bytes).to_string();
+    if !verify_relay_auth(
+        &headers,
+        &state.cfg.relay_secret,
+        "POST",
+        "/relay/stream",
+        &body_text,
+    ) {
+        state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
+        state.metrics.record_request(t0.elapsed().as_millis() as u64, true);
+        return json_err(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Invalid relay signature");
+    }
+
+    let payload: RelayStreamReq = match serde_json::from_str(&body_text) {
+        Ok(p) => p,
+        Err(_) => {
+            state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
+            return json_err(StatusCode::BAD_REQUEST, "INVALID_JSON", "Invalid JSON payload");
+        }
+    };
+
+    let target_url = match is_safe_stream_url(&payload.url) {
+        Some(u) => u,
+        None => {
+            state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
+            return json_err(StatusCode::BAD_REQUEST, "INVALID_STREAM_URL", "Invalid or forbidden stream URL");
+        }
+    };
+
+    let is_head = payload.method.eq_ignore_ascii_case("HEAD");
+    let req_method = if is_head { reqwest::Method::HEAD } else { reqwest::Method::GET };
+    let mut up_req = state.http.request(req_method, target_url.clone()).timeout(Duration::from_secs(20));
+
+    if let Some(range) = headers.get("range").and_then(|v| v.to_str().ok()) {
+        up_req = up_req.header("Range", range);
+    }
+    if !payload.referer.trim().is_empty() {
+        up_req = up_req.header("Referer", payload.referer.trim());
+    }
+    if !payload.cookie.trim().is_empty() {
+        up_req = up_req.header("Cookie", payload.cookie.trim());
+    }
+    let use_okhttp = payload.referer.trim().is_empty() || payload.url.contains("bcdn");
+    let ua = if use_okhttp {
+        "okhttp/4.12.0"
+    } else {
+        "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+    };
+    up_req = up_req.header("User-Agent", ua);
+
+    let up_res = match up_req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
+            state.metrics.record_request(t0.elapsed().as_millis() as u64, true);
+            return json_err(StatusCode::BAD_GATEWAY, "UPSTREAM_UNREACHABLE", &format!("Stream upstream failed: {e}"));
+        }
+    };
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
+    let up_status = StatusCode::from_u16(up_res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    state.metrics.record_request(elapsed_ms, up_status.is_server_error());
+
+    let mut out_headers = HeaderMap::new();
+    for h_name in ["content-type", "content-length", "content-range", "accept-ranges", "retry-after"] {
+        if let Some(val) = up_res.headers().get(h_name) {
+            if let Ok(hn) = axum::http::header::HeaderName::from_bytes(h_name.as_bytes()) {
+                out_headers.insert(hn, val.clone());
+            }
+        }
+    }
+    if let Ok(v) = HeaderValue::from_str(&state.cfg.region_tag) {
+        out_headers.insert("x-relay-region", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&state.cfg.node_id) {
+        out_headers.insert("x-relay-node", v);
+    }
+
+    let body = if is_head {
+        Body::empty()
+    } else {
+        Body::from_stream(up_res.bytes_stream())
+    };
+
+    (up_status, out_headers, body).into_response()
+}

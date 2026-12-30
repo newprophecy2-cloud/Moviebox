@@ -5,7 +5,7 @@ mod moviebox;
 mod routes;
 
 use axum::{
-    routing::{any, get},
+    routing::{any, get, post},
     Router,
 };
 use std::net::SocketAddr;
@@ -17,7 +17,8 @@ use crate::config::AppConfig;
 use crate::metrics::NodeMetrics;
 use crate::moviebox::MovieBoxService;
 use crate::routes::{
-    health_handler, internal_metrics_handler, internal_ping_handler, relay_mb_handler, AppState,
+    health_handler, internal_metrics_handler, internal_ping_handler, relay_mb_handler,
+    relay_stream_handler, AppState,
 };
 
 #[tokio::main]
@@ -40,9 +41,10 @@ async fn main() {
         .expect("Failed to build reqwest HTTP client");
 
     let state = Arc::new(AppState {
-        mb: MovieBoxService::new(http, cfg.clone()),
+        mb: MovieBoxService::new(http.clone(), cfg.clone()),
         metrics: NodeMetrics::new(),
         cfg,
+        http,
     });
 
     // Background warmup of H5 visitor token so first user request is fast
@@ -55,6 +57,7 @@ async fn main() {
         .route("/health", get(health_handler))
         .route("/internal/metrics", get(internal_metrics_handler))
         .route("/relay/internal/ping", get(internal_ping_handler))
+        .route("/relay/stream", post(relay_stream_handler))
         .route("/relay/mb/*tail", any(relay_mb_handler))
         .with_state(state.clone());
 
